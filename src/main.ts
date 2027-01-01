@@ -10,10 +10,22 @@ import {
   primaryMonitor,
   type Monitor,
 } from "@tauri-apps/api/window";
-import { drawPet, type PetState } from "./sprite";
+import {
+  drawPet,
+  spawnHappyBurst,
+  spawnLandingDust,
+  updateParticles,
+  type PetAnimation,
+  type PetState,
+} from "./sprite";
 
 const GRAVITY = 1.2; // physical px per frame, added to velocityY each frame
 const MOVE_THROTTLE_MS = 8; // minimum gap between setPosition IPC calls
+const SLEEP_IDLE_MS = 28_000; // doze off into sleep after 28s untouched
+const HAPPY_DURATION_MS = 560; // length of happy poke hop
+const POKE_MOVE_THRESHOLD_PX = 6; // small click without moving counts as a poke
+const DOUBLE_POKE_MS = 380; // rapid second poke spawns a heart
+const EYE_TRACK_RADIUS_PX = 420; // CSS px distance where eyes follow the cursor
 
 const POLL_INTERVAL_MS = 33; // ~30 fps cursor sampling for click-through
 const ALPHA_THRESHOLD = 10; // canvas alpha above this counts as "on the pet"
@@ -29,7 +41,36 @@ const ctx = canvas.getContext("2d")!;
 const win = getCurrentWindow();
 
 let state: PetState = "idle";
+let stateStartedAt = performance.now();
+let lastInteractionAt = performance.now();
+let lastFrameAt = performance.now();
+let lastPokeAt = 0;
 let scale = 1;
+
+function setState(next: PetState, now = performance.now()): void {
+  if (state === next) return;
+  state = next;
+  stateStartedAt = now;
+}
+
+// Animation signals fed into drawPet() every frame.
+const anim: PetAnimation = {
+  lookX: 0,
+  lookY: 0,
+  velocityX: 0,
+  velocityY: 0,
+  altitude: 0,
+  hovered: false,
+  squash: 0,
+  stateTime: 0,
+  excitement: 0,
+};
+let squashVel = 0;
+let targetLookX = 0;
+let targetLookY = 0;
+let cursorNear = false;
+let prevPosX = 0;
+let smoothVelX = 0;
 
 // Window geometry, all in physical pixels. `pos` is the source of truth that
 // gravity and dragging mutate; `sent` is the last position handed to the OS.
@@ -54,6 +95,7 @@ type Drag = {
   screenY: number;
   winX: number;
   winY: number;
+  moved: boolean;
 };
 let drag: Drag | null = null;
 
@@ -322,9 +364,15 @@ async function resetPosition(): Promise<void> {
       canvas.releasePointerCapture(pointerId);
     }
   }
-  state = "idle";
+  setState("idle");
   velocityY = 0;
+  squashVel = 0;
+  anim.squash = 0.22; // playful little arrival plop
+  anim.excitement = 0.7;
+  lastInteractionAt = performance.now();
+  spawnLandingDust(0.8);
   pos = { x, y };
+  prevPosX = x;
   sent = { x: Number.NaN, y: Number.NaN };
 
   try {
@@ -410,13 +458,36 @@ async function pollCursor(): Promise<void> {
     const localX = cursor.x - Math.round(pos.x);
     const localY = cursor.y - Math.round(pos.y);
 
+    // Smoothly track cursor gaze when it's nearby.
+    const petCenterX = pos.x + outer.width / 2;
+    const petCenterY = pos.y + outer.height / 2;
+    const dx = (cursor.x - petCenterX) / scale;
+    const dy = (cursor.y - petCenterY) / scale;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist < EYE_TRACK_RADIUS_PX) {
+      cursorNear = true;
+      const strength = Math.min(1, dist / 140);
+      targetLookX = dist > 1 ? (dx / dist) * strength : 0;
+      targetLookY = dist > 1 ? (dy / dist) * strength : 0;
+    } else {
+      cursorNear = false;
+    }
+
     if (localX < 0 || localY < 0 || localX >= canvas.width || localY >= canvas.height) {
+      anim.hovered = false;
       await applyIgnoreMouse(true);
       return;
     }
 
     const alpha = sampleAlpha(localX, localY);
-    await applyIgnoreMouse(alpha <= ALPHA_THRESHOLD);
+    const onPet = alpha > ALPHA_THRESHOLD;
+    anim.hovered = onPet;
+    if (onPet && state === "idle") {
+      // Hovering keeps Pebble gently alert.
+      lastInteractionAt = Math.max(lastInteractionAt, performance.now() - SLEEP_IDLE_MS * 0.4);
+    }
+    await applyIgnoreMouse(!onPet);
   } catch {
     // Cursor queries can fail transiently (e.g. while displays are changing).
   } finally {
@@ -467,6 +538,7 @@ async function init(): Promise<void> {
     saved && isOnAnyMonitor(saved, monitors)
       ? clampToMonitors(saved.x, saved.y)
       : bottomCenterOf(primary);
+  prevPosX = pos.x;
 
   resizeCanvas();
   await win.setPosition(new PhysicalPosition(pos.x, pos.y));
@@ -477,30 +549,96 @@ async function init(): Promise<void> {
 
   isHidden = false;
   initialized = true;
+  lastInteractionAt = performance.now();
+  lastFrameAt = lastInteractionAt;
   markReady();
 
   // Draw one frame before polling starts so alpha sampling sees the blob.
-  drawPet(ctx, state, performance.now());
+  spawnHappyBurst(false);
+  drawPet(ctx, state, lastFrameAt, anim);
   requestAnimationFrame(frame);
   startPolling();
 }
 
+function updateAnimation(now: number, dtMs: number): void {
+  const dt = Math.min(dtMs, 50) / 16.667;
+
+  // Smoothed horizontal velocity for drag inertia sway.
+  const rawVx = (pos.x - prevPosX) / Math.max(0.5, dt);
+  prevPosX = pos.x;
+  smoothVelX += (rawVx - smoothVelX) * 0.35;
+
+  // Damped spring driving landing/poke squash & stretch bounce.
+  const stiffness = 0.24;
+  const damping = 0.76;
+  squashVel += -anim.squash * stiffness * dt;
+  squashVel *= Math.pow(damping, dt);
+  anim.squash += squashVel * dt;
+  if (Math.abs(anim.squash) < 0.002 && Math.abs(squashVel) < 0.002) {
+    anim.squash = 0;
+    squashVel = 0;
+  }
+
+  // Smoothly decay excitement / blush glow.
+  anim.excitement = Math.max(0, anim.excitement - 0.015 * dt);
+
+  // If the cursor isn't nearby, wander gaze gently while idle.
+  if (!cursorNear && state === "idle") {
+    const wander = Math.sin(now / 2600) * Math.sin(now / 1100);
+    targetLookX = wander * 0.75;
+    targetLookY = Math.sin(now / 3400) * 0.25;
+  }
+  const gazeLerp = Math.min(1, 0.14 * dt);
+  anim.lookX += (targetLookX - anim.lookX) * gazeLerp;
+  anim.lookY += (targetLookY - anim.lookY) * gazeLerp;
+
+  // Altitude drives contact shadow shrinking & fading.
+  const guess =
+    monitorContainingPoint(pos.x + outer.width / 2, pos.y + outer.height / 2) ??
+    nearestMonitorToPoint(pos.x + outer.width / 2, pos.y + outer.height / 2);
+  const floorY = state === "fall" ? fallFloorY : floorFor(guess);
+  const heightAboveFloor = Math.max(0, floorY - pos.y);
+  anim.altitude = clamp(heightAboveFloor / (260 * scale), 0, 1);
+
+  anim.velocityX = smoothVelX;
+  anim.velocityY = velocityY;
+  anim.stateTime = now - stateStartedAt;
+
+  // Auto-doze off into sleep after being untouched for a while.
+  if (state === "idle" && !drag && now - lastInteractionAt > SLEEP_IDLE_MS) {
+    setState("sleep", now);
+  } else if (state === "happy" && anim.stateTime >= HAPPY_DURATION_MS) {
+    setState("idle", now);
+  }
+
+  updateParticles(dtMs);
+}
+
 function frame(now: number): void {
+  const dtMs = Math.max(0, now - lastFrameAt);
+  lastFrameAt = now;
+
   if (state === "fall") {
     // Gravity in physical px per frame: accelerate, integrate, land on the floor.
     velocityY += GRAVITY;
     pos.y += velocityY;
     if (pos.y >= fallFloorY) {
+      const impact = clamp(velocityY / 16, 0.35, 1.5);
       pos.y = fallFloorY;
       velocityY = 0;
-      state = "idle";
+      setState("idle", now);
+      // Juicy landing squash + dust puff scaled by impact speed.
+      anim.squash = 0.26 * Math.min(1.25, impact);
+      squashVel = -0.02;
+      spawnLandingDust(impact);
       // Persist the resting spot (the release spot was already saved on pointerup).
       void savePosition();
     }
   }
 
+  updateAnimation(now, dtMs);
   syncWindow(now);
-  drawPet(ctx, state, now);
+  drawPet(ctx, state, now, anim);
   requestAnimationFrame(frame);
 }
 
@@ -531,7 +669,7 @@ function syncWindow(now: number): void {
 // actually on. The optimistic cached-monitor floor is used until the query
 // returns, so the first frames never overshoot.
 function startFall(): void {
-  state = "fall";
+  setState("fall");
   velocityY = 0;
   const token = ++fallToken;
 
@@ -575,10 +713,27 @@ function startFall(): void {
 
 function endDrag(pointerId: number): void {
   if (!drag || drag.pointerId !== pointerId) return;
+  const wasPoke = !drag.moved;
   drag = null;
   if (canvas.hasPointerCapture(pointerId)) {
     canvas.releasePointerCapture(pointerId);
   }
+
+  const now = performance.now();
+  lastInteractionAt = now;
+
+  if (wasPoke) {
+    // Quick tap/click makes Pebble do a joyful hop + sparkle burst!
+    const isDouble = now - lastPokeAt < DOUBLE_POKE_MS;
+    lastPokeAt = now;
+    setState("happy", now);
+    anim.squash = -0.18;
+    squashVel = 0.04;
+    anim.excitement = 1;
+    spawnHappyBurst(isDouble);
+    return;
+  }
+
   startFall();
   // Save where the drag ended; the landing spot is saved again once it settles.
   void savePosition();
@@ -588,15 +743,20 @@ canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0 || drag) return;
   event.preventDefault();
 
+  const now = performance.now();
+  lastInteractionAt = now;
+
   drag = {
     pointerId: event.pointerId,
     screenX: event.screenX,
     screenY: event.screenY,
     winX: pos.x,
     winY: pos.y,
+    moved: false,
   };
-  state = "drag";
+  setState("drag", now);
   velocityY = 0;
+  anim.squash = 0.14;
   fallToken++; // invalidate any fall monitor query still in flight
   canvas.setPointerCapture(event.pointerId);
 });
@@ -604,13 +764,19 @@ canvas.addEventListener("pointerdown", (event) => {
 canvas.addEventListener("pointermove", (event) => {
   if (!drag || event.pointerId !== drag.pointerId) return;
 
+  const dx = event.screenX - drag.screenX;
+  const dy = event.screenY - drag.screenY;
+  if (!drag.moved && Math.hypot(dx, dy) >= POKE_MOVE_THRESHOLD_PX) {
+    drag.moved = true;
+  }
+
   // screenX/screenY are CSS px on the virtual desktop; window positions are
   // physical px, so the delta is multiplied by the scale factor. The result is
   // picked up by syncWindow() on the next animation frame. The bounding box of
   // all monitors lets the pet be dragged across monitors.
   const bounds = desktopBounds();
-  pos.x = clamp(drag.winX + (event.screenX - drag.screenX) * scale, bounds.minX, bounds.maxX);
-  pos.y = clamp(drag.winY + (event.screenY - drag.screenY) * scale, bounds.minY, bounds.maxY);
+  pos.x = clamp(drag.winX + dx * scale, bounds.minX, bounds.maxX);
+  pos.y = clamp(drag.winY + dy * scale, bounds.minY, bounds.maxY);
 });
 
 canvas.addEventListener("pointerup", (event) => endDrag(event.pointerId));
